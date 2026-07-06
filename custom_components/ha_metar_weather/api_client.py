@@ -136,6 +136,10 @@ def merge_awc_numerics(
     if station_name:
         merged["station_name"] = station_name
 
+    for key in ("latitude", "longitude", "elevation"):
+        if awc_meta.get(key) is not None:
+            merged[key] = awc_meta[key]
+
     if awc_meta.get("observation_time") is not None:
         merged["observation_time"] = awc_meta["observation_time"]
 
@@ -317,6 +321,15 @@ class MetarApiClient:
             station_name = getattr(station, "name", None) if station else None
             if station_name:
                 parsed_data["station_name"] = station_name
+            for source_attr, target_key in (
+                ("latitude", "latitude"),
+                ("longitude", "longitude"),
+                ("elevation_ft", "elevation"),
+                ("elevation_m", "elevation"),
+            ):
+                value = getattr(station, source_attr, None) if station else None
+                if value is not None and parsed_data.get(target_key) is None:
+                    parsed_data[target_key] = value
 
             # Add observation time
             # AVWX returns Timestamp object with .dt attribute, not datetime directly

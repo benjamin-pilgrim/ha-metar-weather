@@ -324,6 +324,9 @@ class AWCApiClient:
             parsed = {
                 "raw_metar": raw_metar,
                 "station_name": data.get("name"),
+                "latitude": data.get("lat"),
+                "longitude": data.get("lon"),
+                "elevation": data.get("elev"),
                 "observation_time": observation_time.isoformat(),
                 "temperature": temp,
                 "dew_point": dewp,
@@ -360,4 +363,3 @@ async def validate_station_awc(hass: HomeAssistant, icao: str) -> bool:
         return result is not None
     except AWCApiError:
         return False
-
