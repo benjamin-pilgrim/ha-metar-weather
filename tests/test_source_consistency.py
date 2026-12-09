@@ -48,6 +48,7 @@ def test_textual_fields_identical_across_sources():
         "cloud_layers",
         "trend",
         "runway_states",
+        "runway_visual_ranges",
         "cavok",
     ):
         assert merged[field] == parsed[field], f"textual field {field} diverged"
@@ -145,6 +146,7 @@ def test_real_awc_path_matches_parser():
         "cloud_coverage_type",
         "trend",
         "runway_states",
+        "runway_visual_ranges",
         "cavok",
     ):
         assert merged[field] == parsed[field]

@@ -7,6 +7,7 @@ from Gsyltc's reports ("clr Noneft" on clear sky, untranslated layer names).
 
 import pytest
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
@@ -75,10 +76,12 @@ async def _teardown(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     await hass.async_block_till_done()
 
 
-def _cloud_layers_state(hass: HomeAssistant, icao: str) -> str:
-    state = hass.states.get(f"sensor.metar_{icao.lower()}_cloud_layers")
-    assert state is not None
-    return state.state
+def _assert_cloud_layers_disabled(hass: HomeAssistant, icao: str) -> None:
+    entity_id = f"sensor.metar_{icao.lower()}_cloud_layers"
+    assert hass.states.get(entity_id) is None
+    entry = er.async_get(hass).async_get(entity_id)
+    assert entry is not None
+    assert entry.disabled_by == er.RegistryEntryDisabler.INTEGRATION
 
 
 async def test_clear_sky_no_noneft(hass, aioclient_mock):
@@ -87,9 +90,10 @@ async def test_clear_sky_no_noneft(hass, aioclient_mock):
         hass, aioclient_mock, "KAUS",
         "METAR KAUS 101153Z 18007KT 10SM CLR 26/19 A3001",
     )
-    state = _cloud_layers_state(hass, "KAUS")
-    assert state == "No clouds below 12,000 ft"
-    assert "None" not in state
+    _assert_cloud_layers_disabled(hass, "KAUS")
+    weather_state = hass.states.get("weather.kaus_test_station")
+    assert weather_state is not None
+    assert weather_state.attributes["cloud_layers"][0]["coverage"] == "clr"
     await _teardown(hass, entry)
 
 
@@ -98,15 +102,30 @@ async def test_layers_english_default(hass, aioclient_mock):
         hass, aioclient_mock, "LFLC",
         "METAR LFLC 101030Z AUTO 33008KT 9999 SCT058 BKN084 18/04 Q1021 NOSIG",
     )
-    assert _cloud_layers_state(hass, "LFLC") == "Scattered 5800ft, Broken 8400ft"
+    _assert_cloud_layers_disabled(hass, "LFLC")
 
     # Language-independent structured attribute: the contract for automations
-    # and templates now that the state text is localized.
-    state = hass.states.get("sensor.metar_lflc_cloud_layers")
-    assert state.attributes["layers"] == [
-        {"coverage": "scattered", "height": 5800, "type": None},
-        {"coverage": "broken", "height": 8400, "type": None},
+    # and templates now that the detailed cloud sensor is opt-in.
+    weather_state = hass.states.get("weather.lflc_test_station")
+    assert weather_state is not None
+    assert weather_state.attributes["cloud_layers"] == [
+        {
+            "coverage": "scattered",
+            "height": 5800,
+            "type": None,
+            "raw": "SCT058",
+            "type_available": True,
+        },
+        {
+            "coverage": "broken",
+            "height": 8400,
+            "type": None,
+            "raw": "BKN084",
+            "type_available": True,
+        },
     ]
+
+    assert weather_state.attributes["cloud_coverage"] == 44
     await _teardown(hass, entry)
 
 
@@ -117,7 +136,10 @@ async def test_layers_localized_french(hass, aioclient_mock):
         hass, aioclient_mock, "LFLC",
         "METAR LFLC 101030Z AUTO 33008KT 9999 SCT075 BKN250 18/04 Q1021 NOSIG",
     )
-    assert _cloud_layers_state(hass, "LFLC") == "Épars 7500ft, Fragmenté 25000ft"
+    _assert_cloud_layers_disabled(hass, "LFLC")
+    weather_state = hass.states.get("weather.lflc_test_station")
+    assert weather_state is not None
+    assert weather_state.attributes["cloud_layers"][0]["coverage"] == "scattered"
     await _teardown(hass, entry)
 
 
@@ -128,5 +150,8 @@ async def test_clear_sky_localized_french(hass, aioclient_mock):
         hass, aioclient_mock, "LFPO",
         "METAR LFPO 101100Z 27005KT CAVOK 21/10 Q1018 NOSIG",
     )
-    assert _cloud_layers_state(hass, "LFPO") == "Plafond et visibilité OK"
+    _assert_cloud_layers_disabled(hass, "LFPO")
+    weather_state = hass.states.get("weather.lfpo_test_station")
+    assert weather_state is not None
+    assert weather_state.attributes["cloud_layers"][0]["coverage"] == "cavok"
     await _teardown(hass, entry)

@@ -214,8 +214,14 @@ async def test_native_units_mps_station_with_cavok_and_runways(
     assert vis.attributes["unit_of_measurement"] == "m"
     assert float(vis.state) == pytest.approx(10000.0, abs=1e-6)  # CAVOK
 
-    assert _state(hass, "UUEE", "cavok").state == "yes"
-    assert _state(hass, "UUEE", "runway_24l_state").state == "cleared"
+    ent_reg = er.async_get(hass)
+    cavok = ent_reg.async_get("sensor.metar_uuee_cavok")
+    assert cavok is not None
+    assert cavok.disabled_by == er.RegistryEntryDisabler.INTEGRATION
+
+    runway = ent_reg.async_get("sensor.metar_uuee_runway_24l_state")
+    assert runway is not None
+    assert runway.disabled_by == er.RegistryEntryDisabler.INTEGRATION
 
     await _teardown(hass, entry)
 

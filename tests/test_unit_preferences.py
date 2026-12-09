@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.helpers.entity import EntityCategory
 
 from custom_components.ha_metar_weather.sensor import (
     SENSOR_TYPES,
@@ -88,6 +89,41 @@ def test_pressure_sensor_is_atmospheric_pressure():
         DESCRIPTIONS["pressure"].device_class
         == SensorDeviceClass.ATMOSPHERIC_PRESSURE
     )
+
+
+def test_default_sensor_surface_keeps_custom_details_opt_in():
+    enabled = {
+        "temperature",
+        "dew_point",
+        "wind_speed",
+        "wind_gust",
+        "wind_direction",
+        "visibility",
+        "pressure",
+        "humidity",
+    }
+    diagnostic_disabled = {
+        "wind_variable_direction",
+        "runway_visual_range",
+        "weather",
+        "cloud_layers",
+        "cloud_coverage_state",
+        "cloud_coverage_height",
+        "cloud_coverage_type",
+        "raw_metar",
+        "auto_indicator",
+        "cavok",
+        "runway_states",
+        "trend",
+    }
+
+    for key in enabled:
+        assert DESCRIPTIONS[key].entity_registry_enabled_default is True
+        assert DESCRIPTIONS[key].entity_category is None
+
+    for key in diagnostic_disabled:
+        assert DESCRIPTIONS[key].entity_registry_enabled_default is False
+        assert DESCRIPTIONS[key].entity_category == EntityCategory.DIAGNOSTIC
 
 
 # --- MetarSensor.__init__: suggestion must exist before platform add ---------

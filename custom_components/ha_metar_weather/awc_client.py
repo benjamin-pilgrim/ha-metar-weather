@@ -28,6 +28,7 @@ from .const import (
     MILES_TO_KM,
     INHG_TO_HPA,
     AWC_API_BASE_URL,
+    AWC_TAF_API_BASE_URL,
     AWC_API_TIMEOUT,
     DEFAULT_EXCELLENT_VISIBILITY_KM,
 )
@@ -154,6 +155,68 @@ class AWCApiClient:
             METAR data dictionary or None
         """
         result = await self.fetch_metar(icao)
+        if result and len(result) > 0:
+            return result[0]
+        return None
+
+    async def fetch_taf(
+        self,
+        station_ids: str | List[str],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch TAF data from AWC API."""
+        if isinstance(station_ids, list):
+            ids = ",".join(s.upper() for s in station_ids)
+        else:
+            ids = station_ids.upper()
+
+        params = {
+            "ids": ids,
+            "format": "json",
+        }
+
+        try:
+            _LOGGER.debug("Fetching TAF from AWC API for: %s", ids)
+            async with self.session.get(
+                AWC_TAF_API_BASE_URL,
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=AWC_API_TIMEOUT),
+            ) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if isinstance(data, list):
+                        valid_data = [
+                            item for item in data
+                            if item and isinstance(item, dict)
+                        ]
+                        return valid_data if valid_data else None
+                    if isinstance(data, dict) and data:
+                        return [data]
+                    return None
+
+                if response.status == 204:
+                    _LOGGER.debug("No TAF data available for station(s): %s", ids)
+                    return None
+
+                if response.status == 400:
+                    text = await response.text()
+                    raise AWCApiError(f"Invalid TAF request: {text}")
+
+                if response.status == 429:
+                    raise AWCApiError("TAF rate limit exceeded")
+
+                text = await response.text()
+                raise AWCApiError(f"TAF API error {response.status}: {text}")
+
+        except aiohttp.ClientError as err:
+            raise AWCApiError(f"TAF connection error: {err}") from err
+        except json.JSONDecodeError as err:
+            raise AWCApiError(f"Invalid TAF JSON response: {err}") from err
+        except (TimeoutError, asyncio.TimeoutError) as err:
+            raise AWCApiError("TAF request timeout") from err
+
+    async def fetch_single_taf(self, icao: str) -> Optional[Dict[str, Any]]:
+        """Fetch TAF data for a single station."""
+        result = await self.fetch_taf(icao)
         if result and len(result) > 0:
             return result[0]
         return None

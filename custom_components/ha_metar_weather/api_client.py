@@ -28,6 +28,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .awc_client import AWCApiClient, AWCApiError
 from .metar_parser import MetarParser
+from .taf_parser import TafParser
 from .utils import calculate_humidity
 from .const import (
     VALUE_RANGES,
@@ -284,7 +285,53 @@ class MetarApiClient:
         # Single parser for all textual fields, AWC numerics overlaid on top.
         parsed = MetarParser(raw_metar).get_parsed_data()
         merged = merge_awc_numerics(parsed, awc_meta)
+        await self._attach_taf_from_awc(merged)
         return self._validate_and_round(merged)
+
+    async def _attach_taf_from_awc(self, data: Dict[str, Any]) -> None:
+        """Attach parsed TAF data when AWC has one for this station."""
+        try:
+            taf_data = await self._awc_client.fetch_single_taf(self.icao)
+            if not taf_data:
+                data["taf"] = None
+                return
+
+            raw_taf = taf_data.get("rawTAF")
+            if not raw_taf:
+                data["taf"] = None
+                return
+
+            parsed_taf = TafParser(raw_taf).get_parsed_data()
+            for source_key, target_key in (
+                ("issueTime", "issue_time"),
+                ("validTimeFrom", "valid_from"),
+                ("validTimeTo", "valid_to"),
+            ):
+                if taf_data.get(source_key) is not None:
+                    parsed_taf[target_key] = self._format_awc_time(taf_data[source_key])
+
+            data["taf"] = parsed_taf
+        except AWCApiError as err:
+            data["taf"] = None
+            _LOGGER.debug("No usable TAF from AWC for %s: %s", self.icao, err)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            data["taf"] = None
+            _LOGGER.debug("Unexpected TAF fetch error for %s: %s", self.icao, err)
+
+    @staticmethod
+    def _format_awc_time(value: Any) -> Optional[str]:
+        """Format AWC epoch or ISO timestamps as UTC ISO strings."""
+        try:
+            if isinstance(value, (int, float)):
+                return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+            if isinstance(value, str):
+                parsed = value[:-1] + "+00:00" if value.endswith("Z") else value
+                return datetime.fromisoformat(parsed).astimezone(timezone.utc).isoformat()
+        except (TypeError, ValueError, OSError, OverflowError):
+            return None
+        return None
 
     async def _fetch_from_avwx(self) -> Optional[Dict[str, Any]]:
         """Fetch and parse data from AVWX (NOAA FTP).

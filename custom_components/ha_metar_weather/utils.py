@@ -256,3 +256,95 @@ def parse_runway_states_from_raw(raw_metar: str) -> Dict[str, Dict[str, Any]]:
 
     return runway_states
 
+
+def parse_runway_visual_ranges_from_raw(raw_metar: str) -> Dict[str, Dict[str, Any]]:
+    """Parse runway visual range (RVR) groups from a raw METAR string.
+
+    RVR is separate from runway surface state. Examples:
+    - R27/1100
+    - R27/1100U
+    - R27/P1500
+    - R27/M0050
+    - R27/1100V1500D
+    - R16L/1000V1600FT
+
+    Values are normalized to meters for automations while preserving the native
+    value/unit and the raw token.
+    """
+    ranges: Dict[str, Dict[str, Any]] = {}
+
+    def parse_value(token: str) -> tuple[int, bool, bool]:
+        above = token.startswith("P")
+        below = token.startswith("M")
+        digits = token[1:] if above or below else token
+        return int(digits), above, below
+
+    def to_meters(value: int, unit: str) -> int:
+        if unit == UnitOfLength.FEET:
+            return round(value * 0.3048)
+        return value
+
+    try:
+        for token in raw_metar.split():
+            match = re.fullmatch(
+                r"R(?P<runway>\d{2}[LCR]?)/"
+                r"(?P<first>[MP]?\d{4})"
+                r"(?:V(?P<second>[MP]?\d{4}))?"
+                r"(?P<trend>[UDN])?"
+                r"(?P<unit>FT)?",
+                token,
+            )
+            if not match:
+                continue
+
+            native_unit = UnitOfLength.FEET if match.group("unit") else UnitOfLength.METERS
+            first_value, first_above, first_below = parse_value(match.group("first"))
+            second_group = match.group("second")
+
+            trend_code = match.group("trend")
+            trend = {
+                "U": "upward",
+                "D": "downward",
+                "N": "no_change",
+            }.get(trend_code)
+
+            state: Dict[str, Any] = {
+                "runway": match.group("runway"),
+                "raw": token,
+                "native_unit": native_unit,
+                "trend": trend,
+            }
+
+            if second_group:
+                second_value, second_above, second_below = parse_value(second_group)
+                state.update({
+                    "range_m": None,
+                    "min_range_m": to_meters(first_value, native_unit),
+                    "max_range_m": to_meters(second_value, native_unit),
+                    "native_range": None,
+                    "native_min_range": first_value,
+                    "native_max_range": second_value,
+                    "above_maximum": first_above or second_above,
+                    "below_minimum": first_below or second_below,
+                    "variable": True,
+                })
+            else:
+                state.update({
+                    "range_m": to_meters(first_value, native_unit),
+                    "min_range_m": to_meters(first_value, native_unit),
+                    "max_range_m": to_meters(first_value, native_unit),
+                    "native_range": first_value,
+                    "native_min_range": first_value,
+                    "native_max_range": first_value,
+                    "above_maximum": first_above,
+                    "below_minimum": first_below,
+                    "variable": False,
+                })
+
+            ranges[match.group("runway")] = state
+            _LOGGER.debug("Parsed RVR for runway %s: %s", match.group("runway"), state)
+
+    except Exception as err:
+        _LOGGER.warning("Error parsing RVR from raw METAR: %s", err)
+
+    return ranges

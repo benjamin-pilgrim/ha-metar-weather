@@ -13,7 +13,10 @@ import json
 from pathlib import Path
 
 from custom_components.ha_metar_weather.metar_parser import MetarParser
-from custom_components.ha_metar_weather.sensor import format_cloud_layers
+from custom_components.ha_metar_weather.sensor import (
+    format_cloud_layers,
+    lowest_runway_visual_range,
+)
 
 TRANSLATIONS = (
     Path(__file__).resolve().parent.parent
@@ -100,6 +103,26 @@ def test_prefix_group_with_slash_height_renders_bare_name():
     assert format_cloud_layers(layers, _names("en")) == "Broken"
 
 
+def test_uk_auto_cloud_layers_preserve_raw_type_availability():
+    layers = _layers("METAR EGUW 190920Z AUTO 34013KT 9999 FEW031/// BKN038/// 16/08 Q1023")
+    assert layers == [
+        {
+            "coverage": "few",
+            "height": 3100,
+            "type": None,
+            "raw": "FEW031///",
+            "type_available": False,
+        },
+        {
+            "coverage": "broken",
+            "height": 3800,
+            "type": None,
+            "raw": "BKN038///",
+            "type_available": False,
+        },
+    ]
+
+
 def test_amount_unknown_slug_is_in_enum_options():
     """cloud_coverage_state (ENUM) shows the first layer's coverage slug; an
     option missing from the closed vocabulary makes HA reject the state."""
@@ -171,6 +194,15 @@ def test_unknown_slug_falls_back_to_slug_itself():
 def test_empty_names_never_raises():
     layers = _layers("METAR KAUS 101153Z 18007KT 10SM CLR 26/19 A3001")
     assert format_cloud_layers(layers, {}) == "clr"
+
+
+def test_lowest_runway_visual_range_prefers_restrictive_minimum():
+    assert lowest_runway_visual_range({
+        "runway_visual_ranges": {
+            "27R": {"range_m": 900, "min_range_m": 900},
+            "27L": {"range_m": None, "min_range_m": 550, "max_range_m": 1100},
+        }
+    }) == 550
 
 
 def test_malformed_layers_are_skipped():

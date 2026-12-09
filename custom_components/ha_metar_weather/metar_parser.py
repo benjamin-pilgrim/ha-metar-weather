@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional, Union
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Union
 
 from .const import (
     CLOUD_COVERAGE,
@@ -27,7 +28,11 @@ from .const import (
     INHG_TO_HPA,
     MILES_TO_KM,
 )
-from .utils import calculate_humidity, parse_runway_states_from_raw
+from .utils import (
+    calculate_humidity,
+    parse_runway_states_from_raw,
+    parse_runway_visual_ranges_from_raw,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,6 +51,8 @@ class CloudLayer:
     coverage: str
     height: Optional[int]
     type: Optional[str] = None
+    raw: Optional[str] = None
+    type_available: Optional[bool] = None
 
     def __str__(self) -> str:
         """Return string representation of cloud layer."""
@@ -82,7 +89,7 @@ class MetarParser:
     RUNWAY_SURFACE_CODES = RUNWAY_SURFACE_CODES
     RUNWAY_COVERAGE_CODES = RUNWAY_COVERAGE_CODES
 
-    def __init__(self, raw_metar: str):
+    def __init__(self, raw_metar: str, now: Optional[datetime] = None):
         """Initialize parser with a raw METAR string.
 
         The parser is a pure ``raw -> dict`` transform. Both data sources (AWC
@@ -91,9 +98,11 @@ class MetarParser:
         authoritative numerics) are layered in by the api_client afterwards.
         """
         self.raw_metar = raw_metar or ""
+        self._now = now
         # Caches for expensive parsing operations
         self._cloud_layers_cache: Optional[List[CloudLayer]] = None
         self._runway_states_cache: Optional[Dict[str, RunwayState]] = None
+        self._runway_visual_ranges_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._body_parts_cache: Optional[List[str]] = None
         if not self.raw_metar:
             _LOGGER.warning("Empty raw METAR string received, parsing may be incomplete")
@@ -144,7 +153,9 @@ class MetarParser:
                     layer = CloudLayer(
                         coverage=coverage,
                         height=height,
-                        type=cloud_type
+                        type=cloud_type,
+                        raw=part,
+                        type_available=not part.endswith("///"),
                     )
                     layers.append(layer)
                     _LOGGER.debug("Parsed cloud layer: %s at %s feet", coverage, height)
@@ -152,7 +163,13 @@ class MetarParser:
                 # Clear sky indicators: SKC, CLR, NSC, NCD, CAVOK
                 elif part in ['SKC', 'CLR', 'NSC', 'NCD', 'CAVOK']:
                     coverage = self.CLOUD_COVERAGE.get(part, part)
-                    layer = CloudLayer(coverage=coverage, height=None, type=None)
+                    layer = CloudLayer(
+                        coverage=coverage,
+                        height=None,
+                        type=None,
+                        raw=part,
+                        type_available=False if part == "NCD" else None,
+                    )
                     layers.append(layer)
                     _LOGGER.debug("Parsed clear sky indicator: %s", part)
 
@@ -173,6 +190,8 @@ class MetarParser:
                             coverage="amount_unknown",
                             height=height,
                             type=cloud_type,
+                            raw=part,
+                            type_available=bool(cloud_type),
                         ))
                         _LOGGER.debug("Parsed unknown-amount cloud group: %s", part)
 
@@ -188,7 +207,9 @@ class MetarParser:
                         layer = CloudLayer(
                             coverage="vertical_visibility",
                             height=None,
-                            type=None
+                            type=None,
+                            raw=part,
+                            type_available=None,
                         )
                         layers.append(layer)
                         _LOGGER.debug("Parsed vertical visibility: undefined (VV///)")
@@ -197,7 +218,9 @@ class MetarParser:
                         layer = CloudLayer(
                             coverage="vertical_visibility",
                             height=height,
-                            type=None
+                            type=None,
+                            raw=part,
+                            type_available=None,
                         )
                         layers.append(layer)
                         _LOGGER.debug("Parsed vertical visibility: %s feet", height)
@@ -235,6 +258,16 @@ class MetarParser:
             for runway, state in raw_states.items()
         }
         return self._runway_states_cache
+
+    def parse_runway_visual_ranges(self) -> Dict[str, Dict[str, Any]]:
+        """Parse runway visual range groups from METAR."""
+        if self._runway_visual_ranges_cache is not None:
+            return self._runway_visual_ranges_cache
+
+        self._runway_visual_ranges_cache = parse_runway_visual_ranges_from_raw(
+            self.raw_metar
+        )
+        return self._runway_visual_ranges_cache
 
     def parse_weather_groups(self) -> List[Dict[str, Any]]:
         """Parse weather phenomena into structured groups of canonical slugs.
@@ -557,10 +590,17 @@ class MetarParser:
 
         data = {
             "raw_metar": self.raw_metar,
+            "observation_time": self._parse_observation_time(body_parts),
             "station_name": station_name,  # May be None for AVWX fallback
             # Convert CloudLayer objects to dicts for consistency with AWC client
             "cloud_layers": [
-                {"coverage": l.coverage, "height": l.height, "type": l.type}
+                {
+                    "coverage": l.coverage,
+                    "height": l.height,
+                    "type": l.type,
+                    "raw": l.raw,
+                    "type_available": l.type_available,
+                }
                 for l in cloud_layers
             ],
             "cloud_coverage_state": self.parse_cloud_coverage(),
@@ -570,6 +610,7 @@ class MetarParser:
             "weather_groups": self.parse_weather_groups(),
             "trend": self.parse_trend(),
             "runway_states": {rwy: state.__dict__ for rwy, state in self.parse_runway_states().items()},
+            "runway_visual_ranges": self.parse_runway_visual_ranges(),
             "temperature": temp,
             "dew_point": dew,
             "humidity": humidity,
@@ -586,6 +627,56 @@ class MetarParser:
 
         _LOGGER.debug("Parsed METAR data: %s", data)
         return data
+
+    def _parse_observation_time(self, raw_parts: List[str]) -> Optional[str]:
+        """Parse the METAR YYGGggZ group into an ISO UTC timestamp.
+
+        METAR reports contain day-of-month and UTC time, but not month/year. Use
+        the nearest valid date in the previous, current, or next UTC month so
+        reports fetched around month boundaries resolve correctly.
+        """
+        try:
+            now = self._now or datetime.now(timezone.utc)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            else:
+                now = now.astimezone(timezone.utc)
+
+            for part in raw_parts:
+                match = re.fullmatch(r"(\d{2})(\d{2})(\d{2})Z", part)
+                if not match:
+                    continue
+
+                day = int(match.group(1))
+                hour = int(match.group(2))
+                minute = int(match.group(3))
+                if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+                    return None
+
+                candidates = []
+                for month_offset in (-1, 0, 1):
+                    year, month = self._shift_month(now.year, now.month, month_offset)
+                    try:
+                        candidates.append(
+                            datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+                        )
+                    except ValueError:
+                        continue
+
+                if not candidates:
+                    return None
+                return min(candidates, key=lambda candidate: abs(candidate - now)).isoformat()
+
+            return None
+        except Exception as err:
+            _LOGGER.error("Error parsing observation time: %s", err)
+            return None
+
+    @staticmethod
+    def _shift_month(year: int, month: int, offset: int) -> tuple[int, int]:
+        """Return ``(year, month)`` shifted by whole months."""
+        month_index = (year * 12) + (month - 1) + offset
+        return month_index // 12, (month_index % 12) + 1
 
     def _parse_wind(self, raw_parts: List[str]) -> Dict[str, Optional[Union[float, str]]]:
         """Parse wind information from METAR."""

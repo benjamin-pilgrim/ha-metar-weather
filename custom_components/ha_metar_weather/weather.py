@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.weather import (
@@ -24,7 +25,9 @@ from homeassistant.components.weather import (
     ATTR_CONDITION_SNOWY,
     ATTR_CONDITION_SNOWY_RAINY,
     ATTR_CONDITION_SUNNY,
+    Forecast,
     WeatherEntity,
+    WeatherEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -57,6 +60,20 @@ _LOGGER = logging.getLogger(__name__)
 _CLEAR_COVERAGE = {"clear", "clear_sky", "clr", "no_significant", "ncd", "cavok"}
 _PARTLY_CLOUDY_COVERAGE = {"few", "scattered"}
 _CLOUDY_COVERAGE = {"broken", "overcast", "vertical_visibility", "amount_unknown"}
+_CLOUD_COVERAGE_PERCENT = {
+    "clear": 0,
+    "clear_sky": 0,
+    "clr": 0,
+    "no_significant": 0,
+    "ncd": 0,
+    "cavok": 0,
+    "few": 19,
+    "scattered": 44,
+    "broken": 75,
+    "overcast": 100,
+    "vertical_visibility": 100,
+    "amount_unknown": None,
+}
 _AIRPORT_SUFFIX_RE = re.compile(
     r"\s+(?:arpt|airport|aerodrome|airfield|intl|international)\.?$",
     re.IGNORECASE,
@@ -128,6 +145,136 @@ def _station_display_name(station: str, data: dict[str, Any] | None) -> str:
     return name or f"METAR {station}"
 
 
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    """Parse an ISO timestamp as UTC."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _ceil_hour(value: datetime) -> datetime:
+    """Round a datetime up to the next whole UTC hour."""
+    value = value.astimezone(timezone.utc)
+    rounded = value.replace(minute=0, second=0, microsecond=0)
+    if rounded < value:
+        rounded += timedelta(hours=1)
+    return rounded
+
+
+def _forecast_entry_from_conditions(
+    forecast_time: datetime,
+    conditions: dict[str, Any],
+    probability: int | None = None,
+) -> Forecast:
+    """Convert parsed TAF conditions into a Home Assistant forecast entry."""
+    entry: Forecast = {
+        "datetime": forecast_time.isoformat(),
+        "condition": _condition_from_data(conditions),
+    }
+
+    if probability is not None:
+        entry["precipitation_probability"] = probability
+    if conditions.get("wind_direction") is not None:
+        entry["wind_bearing"] = conditions["wind_direction"]
+    elif conditions.get("wind_variable_direction") == "VRB":
+        entry["wind_bearing"] = "VRB"
+    if conditions.get("wind_speed") is not None:
+        entry["native_wind_speed"] = _as_float(conditions["wind_speed"])
+    if conditions.get("wind_gust") is not None:
+        entry["native_wind_gust_speed"] = _as_float(conditions["wind_gust"])
+
+    coverage = conditions.get("cloud_coverage_state")
+    cloud_coverage = _CLOUD_COVERAGE_PERCENT.get(coverage)
+    if cloud_coverage is not None:
+        entry["cloud_coverage"] = cloud_coverage
+
+    return entry
+
+
+def _hourly_forecast_from_taf(
+    taf: dict[str, Any] | None,
+    now: datetime | None = None,
+) -> list[Forecast]:
+    """Expand parsed TAF periods into future hourly forecast samples."""
+    if not taf:
+        return []
+
+    periods = taf.get("periods") or []
+    if not periods:
+        return []
+
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    valid_from = _parse_iso_datetime(taf.get("valid_from"))
+    valid_to = _parse_iso_datetime(taf.get("valid_to"))
+    if valid_to is None:
+        valid_to = max(
+            (
+                parsed
+                for period in periods
+                if (parsed := _parse_iso_datetime(period.get("time_to"))) is not None
+            ),
+            default=None,
+        )
+    if valid_to is None or valid_to <= now_utc:
+        return []
+
+    start = _ceil_hour(max(now_utc, valid_from or now_utc))
+    if start >= valid_to:
+        return []
+
+    end = min(valid_to, start + timedelta(hours=48))
+    forecast: list[Forecast] = []
+    cursor = start
+    while cursor < end:
+        active = _conditions_for_taf_hour(periods, cursor)
+        if active:
+            conditions, probability = active
+            forecast.append(_forecast_entry_from_conditions(cursor, conditions, probability))
+        cursor += timedelta(hours=1)
+
+    return forecast
+
+
+def _conditions_for_taf_hour(
+    periods: list[dict[str, Any]],
+    forecast_time: datetime,
+) -> tuple[dict[str, Any], int | None] | None:
+    """Return the prevailing or temporary TAF conditions for a forecast hour."""
+    prevailing: dict[str, Any] | None = None
+    temporary: tuple[dict[str, Any], int | None] | None = None
+
+    for period in periods:
+        conditions = period.get("conditions") or {}
+        time_from = _parse_iso_datetime(period.get("time_from"))
+        time_to = _parse_iso_datetime(period.get("time_to"))
+        if time_from is None or forecast_time < time_from:
+            continue
+
+        indicator = period.get("change_indicator")
+        if indicator in {"initial", "becmg", "fm"}:
+            prevailing = conditions
+            continue
+
+        if indicator in {"tempo", "prob"} and (time_to is None or forecast_time < time_to):
+            probability = period.get("probability")
+            temporary = (
+                conditions,
+                int(probability) if isinstance(probability, int) else None,
+            )
+
+    if temporary:
+        return temporary
+    if prevailing:
+        return prevailing, None
+    return None
+
+
 class MetarWeatherEntity(CoordinatorEntity, WeatherEntity):
     """Weather entity backed by a single METAR station coordinator."""
 
@@ -173,6 +320,14 @@ class MetarWeatherEntity(CoordinatorEntity, WeatherEntity):
         return self.coordinator.last_update_success and bool(self.coordinator.data)
 
     @property
+    def supported_features(self) -> WeatherEntityFeature:
+        """Return supported features for the current station data."""
+        taf = (self.coordinator.data or {}).get("taf")
+        if taf and taf.get("periods"):
+            return WeatherEntityFeature.FORECAST_HOURLY
+        return WeatherEntityFeature(0)
+
+    @property
     def condition(self) -> str | None:
         """Return the current condition."""
         if not self.coordinator.data:
@@ -193,6 +348,12 @@ class MetarWeatherEntity(CoordinatorEntity, WeatherEntity):
     def humidity(self) -> float | None:
         """Return relative humidity percentage."""
         return _as_float((self.coordinator.data or {}).get("humidity"))
+
+    @property
+    def cloud_coverage(self) -> int | None:
+        """Return current cloud coverage percentage."""
+        coverage = (self.coordinator.data or {}).get("cloud_coverage_state")
+        return _CLOUD_COVERAGE_PERCENT.get(coverage)
 
     @property
     def native_wind_speed(self) -> float | None:
@@ -246,6 +407,15 @@ class MetarWeatherEntity(CoordinatorEntity, WeatherEntity):
             attrs["weather_groups"] = weather_groups
         if cloud_layers := data.get("cloud_layers"):
             attrs["cloud_layers"] = cloud_layers
+        if runway_visual_ranges := data.get("runway_visual_ranges"):
+            attrs["runway_visual_ranges"] = runway_visual_ranges
+        if taf := data.get("taf"):
+            attrs["raw_taf"] = taf.get("raw_taf")
+            attrs["taf_issue_time"] = taf.get("issue_time")
+            attrs["taf_valid_from"] = taf.get("valid_from")
+            attrs["taf_valid_to"] = taf.get("valid_to")
+            attrs["taf_summary"] = taf.get("summary")
+            attrs["taf_periods"] = taf.get("periods")
 
         if hasattr(self.coordinator, "client") and hasattr(
             self.coordinator.client, "last_source"
@@ -253,6 +423,10 @@ class MetarWeatherEntity(CoordinatorEntity, WeatherEntity):
             attrs["data_source"] = self.coordinator.client.last_source
 
         return {key: value for key, value in attrs.items() if value is not None}
+
+    async def async_forecast_hourly(self) -> list[Forecast] | None:
+        """Return TAF periods through Home Assistant's hourly forecast API."""
+        return _hourly_forecast_from_taf((self.coordinator.data or {}).get("taf"))
 
 
 async def async_setup_entry(

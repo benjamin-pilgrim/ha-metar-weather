@@ -91,6 +91,7 @@ RETRY_INTERVALS: Final[tuple[int, ...]] = (2, 5, 10, 30)
 
 # API configuration
 AWC_API_BASE_URL: Final[str] = "https://aviationweather.gov/api/data/metar"
+AWC_TAF_API_BASE_URL: Final[str] = "https://aviationweather.gov/api/data/taf"
 AWC_API_TIMEOUT: Final[int] = 30  # seconds
 AVWX_TIMEOUT: Final[int] = 30  # seconds
 

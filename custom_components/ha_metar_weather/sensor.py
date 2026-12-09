@@ -28,6 +28,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.update_coordinator import (
@@ -148,6 +149,20 @@ def format_cloud_layers(
         if len(state) > MAX_LENGTH_STATE_STATE:
             state = state[: MAX_LENGTH_STATE_STATE - 3] + "..."
     return state or None
+
+
+def lowest_runway_visual_range(data: dict[str, Any]) -> Optional[int]:
+    """Return the lowest reported RVR in meters across all runways."""
+    values = []
+    for details in (data.get("runway_visual_ranges") or {}).values():
+        if not isinstance(details, dict):
+            continue
+        value = details.get("min_range_m")
+        if value is None:
+            value = details.get("range_m")
+        if isinstance(value, (int, float)):
+            values.append(int(value))
+    return min(values) if values else None
 
 
 async def async_cloud_layer_names(hass: HomeAssistant) -> dict[str, str]:
@@ -288,6 +303,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         name="Wind Variable Direction",
         value_fn=lambda data: data.get("wind_variable_direction"),
         icon="mdi:compass-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="wind_direction",
@@ -311,6 +328,19 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("visibility"),
         icon="mdi:eye",
         trend_threshold=1.0,
+    ),
+    MetarSensorEntityDescription(
+        key="runway_visual_range",
+        name="Runway Visual Range",
+        native_unit_of_measurement=UnitOfLength.METERS,
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        value_fn=lowest_runway_visual_range,
+        icon="mdi:runway",
+        has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="pressure",
@@ -345,6 +375,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("weather", "clear"),
         icon="mdi:weather-partly-cloudy",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="cloud_layers",
@@ -354,6 +386,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("cloud_layers"),
         icon="mdi:cloud",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="cloud_coverage_state",
@@ -364,6 +398,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("cloud_coverage_state", "clear"),
         icon="mdi:cloud",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="cloud_coverage_height",
@@ -375,6 +411,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("cloud_coverage_height"),
         icon="mdi:cloud-outline",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="cloud_coverage_type",
@@ -385,6 +423,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("cloud_coverage_type", "none"),
         icon="mdi:cloud",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="raw_metar",
@@ -392,6 +432,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("raw_metar"),
         icon="mdi:text",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="auto_indicator",
@@ -402,6 +444,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: "auto" if data.get("auto") else "manual",
         icon="mdi:robot",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="cavok",
@@ -412,6 +456,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: "yes" if data.get("cavok") else "no",
         icon="mdi:weather-sunny",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="runway_states",
@@ -425,6 +471,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         ) or "No Runway Data",
         icon="mdi:runway",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     MetarSensorEntityDescription(
         key="trend",
@@ -434,6 +482,8 @@ SENSOR_TYPES: tuple[MetarSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("trend"),
         icon="mdi:trending-up",
         has_history=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
 )
 
@@ -566,14 +616,35 @@ class MetarSensor(CoordinatorEntity, SensorEntity):
                 if layers is not None:
                     attrs["layers"] = layers
 
+            if key == "runway_visual_range":
+                ranges = self.coordinator.data.get("runway_visual_ranges")
+                if ranges is not None:
+                    attrs["runway_visual_ranges"] = ranges
+
             # Per-runway sensor (state = surface slug): expose the rest as attrs.
-            if key.startswith("runway_") and key != "runway_states":
+            if key.startswith("runway_") and key not in {
+                "runway_states",
+                "runway_visual_range",
+            }:
                 runway_id = key[len("runway_"):]
                 rstate = (self.coordinator.data.get("runway_states") or {}).get(runway_id)
                 if rstate:
                     attrs["coverage"] = rstate.get("coverage")
                     attrs["depth"] = rstate.get("depth")
                     attrs["friction"] = rstate.get("friction")
+
+            if key.startswith("rvr_"):
+                runway_id = key[len("rvr_"):]
+                rvr = (
+                    self.coordinator.data.get("runway_visual_ranges") or {}
+                ).get(runway_id)
+                if rvr:
+                    attrs.update({
+                        attr: value
+                        for attr, value in rvr.items()
+                        if attr not in {"range_m", "min_range_m"}
+                        and value is not None
+                    })
 
             if self.entity_description.has_history and self.hass.data.get(DOMAIN, {}).get("storage"):
                 storage = self.hass.data[DOMAIN]["storage"]
@@ -757,6 +828,35 @@ async def async_setup_entry(
                                 ).get("surface"),
                                 icon="mdi:runway",
                                 has_history=False,
+                                entity_category=EntityCategory.DIAGNOSTIC,
+                                entity_registry_enabled_default=False,
+                            ),
+                            config_entry=config_entry,
+                        )
+                    )
+
+            runway_visual_ranges = coordinator.data.get("runway_visual_ranges", {})
+            if runway_visual_ranges:
+                for runway in runway_visual_ranges:
+                    _LOGGER.debug("Creating RVR sensor for runway %s at station %s", runway, station_upper)
+                    entities.append(
+                        MetarSensor(
+                            coordinator=coordinator,
+                            station=station_upper,
+                            description=MetarSensorEntityDescription(
+                                key=f"rvr_{runway}",
+                                name=f"Runway {runway} Visual Range",
+                                native_unit_of_measurement=UnitOfLength.METERS,
+                                device_class=SensorDeviceClass.DISTANCE,
+                                state_class=SensorStateClass.MEASUREMENT,
+                                suggested_display_precision=0,
+                                value_fn=lambda data, r=runway: (
+                                    data.get("runway_visual_ranges", {}).get(r) or {}
+                                ).get("min_range_m"),
+                                icon="mdi:runway",
+                                has_history=False,
+                                entity_category=EntityCategory.DIAGNOSTIC,
+                                entity_registry_enabled_default=False,
                             ),
                             config_entry=config_entry,
                         )

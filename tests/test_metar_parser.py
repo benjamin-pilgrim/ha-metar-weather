@@ -5,6 +5,8 @@ the textual (weather / clouds / trend / runway) and numeric output so both the
 AWC and AVWX data paths can rely on a single parser (see issue #3).
 """
 
+from datetime import datetime, timezone
+
 import pytest
 
 from custom_components.ha_metar_weather.metar_parser import MetarParser
@@ -14,10 +16,30 @@ def parse(raw: str) -> dict:
     return MetarParser(raw).get_parsed_data()
 
 
+def parse_at(raw: str, now: datetime) -> dict:
+    return MetarParser(raw, now=now).get_parsed_data()
+
+
 def test_parser_accepts_raw_string():
     """MetarParser is constructed from a raw METAR string, not an object."""
     data = parse("KJFK 121651Z 18010KT 10SM FEW020 22/18 A2992")
     assert data["raw_metar"] == "KJFK 121651Z 18010KT 10SM FEW020 22/18 A2992"
+
+
+def test_observation_time_from_metar_day_time_group():
+    data = parse_at(
+        "METAR EGUW 190920Z AUTO 34013KT 9999 FEW031/// BKN038/// 16/08 Q1023",
+        datetime(2026, 7, 19, 10, 0, tzinfo=timezone.utc),
+    )
+    assert data["observation_time"] == "2026-07-19T09:20:00+00:00"
+
+
+def test_observation_time_uses_nearest_month_at_boundary():
+    data = parse_at(
+        "METAR EGUW 302350Z AUTO 34013KT 9999 FEW031/// 16/08 Q1023",
+        datetime(2026, 8, 1, 0, 5, tzinfo=timezone.utc),
+    )
+    assert data["observation_time"] == "2026-07-30T23:50:00+00:00"
 
 
 def test_light_rain_weather():
@@ -143,6 +165,42 @@ def test_runway_state_parsed():
     assert runways["06R"]["surface"] == "wet"
     assert runways["06R"]["coverage"] == "cov_51_100"
     assert runways["06R"]["friction"] == pytest.approx(0.6)
+
+
+def test_runway_visual_range_parsed_separately_from_runway_state():
+    data = parse("EGLL 190920Z 26008KT 0400 R27R/0750D FG VV002 10/10 Q1012")
+
+    assert data["visibility"] == pytest.approx(0.4)
+    assert data["runway_states"] == {}
+    rvr = data["runway_visual_ranges"]["27R"]
+    assert rvr["raw"] == "R27R/0750D"
+    assert rvr["range_m"] == 750
+    assert rvr["min_range_m"] == 750
+    assert rvr["max_range_m"] == 750
+    assert rvr["native_unit"] == "m"
+    assert rvr["trend"] == "downward"
+    assert rvr["below_minimum"] is False
+    assert rvr["above_maximum"] is False
+    assert rvr["variable"] is False
+
+
+def test_runway_visual_range_handles_limits_and_feet():
+    data = parse("KJFK 121651Z 18010KT 1/2SM R04L/M0600FT R04R/1000V1600FT FG 12/12 A3001")
+
+    left = data["runway_visual_ranges"]["04L"]
+    assert left["range_m"] == 183
+    assert left["native_range"] == 600
+    assert left["native_unit"] == "ft"
+    assert left["below_minimum"] is True
+
+    right = data["runway_visual_ranges"]["04R"]
+    assert right["range_m"] is None
+    assert right["min_range_m"] == 305
+    assert right["max_range_m"] == 488
+    assert right["native_min_range"] == 1000
+    assert right["native_max_range"] == 1600
+    assert right["native_unit"] == "ft"
+    assert right["variable"] is True
 
 
 def test_station_name_falls_back_to_icao():
