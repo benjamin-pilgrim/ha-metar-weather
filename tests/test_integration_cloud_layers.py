@@ -6,7 +6,7 @@ from Gsyltc's reports ("clr Noneft" on clear sky, untranslated layer names).
 """
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import entity_registry as er
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -84,6 +84,19 @@ def _assert_cloud_layers_disabled(hass: HomeAssistant, icao: str) -> None:
     assert entry.disabled_by == er.RegistryEntryDisabler.INTEGRATION
 
 
+def _weather_state(hass: HomeAssistant, entry: MockConfigEntry) -> State:
+    registry = er.async_get(hass)
+    weather_entries = [
+        entity
+        for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
+        if entity.domain == "weather"
+    ]
+    assert len(weather_entries) == 1
+    state = hass.states.get(weather_entries[0].entity_id)
+    assert state is not None
+    return state
+
+
 async def test_clear_sky_no_noneft(hass, aioclient_mock):
     """Issue #11: CLR rendered as 'clr Noneft'."""
     entry = await _setup_station(
@@ -91,8 +104,7 @@ async def test_clear_sky_no_noneft(hass, aioclient_mock):
         "METAR KAUS 101153Z 18007KT 10SM CLR 26/19 A3001",
     )
     _assert_cloud_layers_disabled(hass, "KAUS")
-    weather_state = hass.states.get("weather.kaus_test_station")
-    assert weather_state is not None
+    weather_state = _weather_state(hass, entry)
     assert weather_state.attributes["cloud_layers"][0]["coverage"] == "clr"
     await _teardown(hass, entry)
 
@@ -106,8 +118,7 @@ async def test_layers_english_default(hass, aioclient_mock):
 
     # Language-independent structured attribute: the contract for automations
     # and templates now that the detailed cloud sensor is opt-in.
-    weather_state = hass.states.get("weather.lflc_test_station")
-    assert weather_state is not None
+    weather_state = _weather_state(hass, entry)
     assert weather_state.attributes["cloud_layers"] == [
         {
             "coverage": "scattered",
@@ -137,8 +148,7 @@ async def test_layers_localized_french(hass, aioclient_mock):
         "METAR LFLC 101030Z AUTO 33008KT 9999 SCT075 BKN250 18/04 Q1021 NOSIG",
     )
     _assert_cloud_layers_disabled(hass, "LFLC")
-    weather_state = hass.states.get("weather.lflc_test_station")
-    assert weather_state is not None
+    weather_state = _weather_state(hass, entry)
     assert weather_state.attributes["cloud_layers"][0]["coverage"] == "scattered"
     await _teardown(hass, entry)
 
@@ -151,7 +161,6 @@ async def test_clear_sky_localized_french(hass, aioclient_mock):
         "METAR LFPO 101100Z 27005KT CAVOK 21/10 Q1018 NOSIG",
     )
     _assert_cloud_layers_disabled(hass, "LFPO")
-    weather_state = hass.states.get("weather.lfpo_test_station")
-    assert weather_state is not None
+    weather_state = _weather_state(hass, entry)
     assert weather_state.attributes["cloud_layers"][0]["coverage"] == "cavok"
     await _teardown(hass, entry)
